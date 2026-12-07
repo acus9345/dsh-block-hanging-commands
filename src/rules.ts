@@ -200,7 +200,7 @@ const repl: Rule = (c) => {
     if (c.prog === 'sftp' && has(a, '-b')) return undefined
     if (c.prog === 'erl' && has(a, '-noshell')) return undefined
     if (['gdb', 'lldb', 'ftp', 'sftp', 'telnet'].includes(c.prog)) return replFinding(c.prog, `use ${bare}`)
-    if (pos.length > 0 || a.some(x => ['-e', '-c', '-g', '--script', '--eval', '-M', '-script'].includes(x))) return undefined
+    if (pos.length > 0 || a.some(x => ['-e', '-c', '-g', '--script', '--eval', '-M', '-script'].includes(x)) || ((c.prog === 'clj' || c.prog === 'clojure') && a.some(x => /^-[MXT]./.test(x) || x === '-P'))) return undefined
     return replFinding(c.prog, `use ${bare}`)
   }
   if (c.prog === 'php') {
@@ -265,18 +265,46 @@ const remoteShell: Rule = (c) => {
 }
 
 const CONTAINER_CLIS = new Set(['docker', 'podman', 'nerdctl'])
+const DOCKER_VALUE_FLAGS = new Set(['-H', '--host', '-c', '--context', '--config', '-l', '--log-level'])
+const COMPOSE_VALUE_FLAGS = new Set(['-f', '--file', '-p', '--project-name', '--project-directory', '--env-file', '--profile', '--ansi', '--progress', '-H', '--host'])
+const KUBE_VALUE_FLAGS = new Set(['-n', '--namespace', '--context', '--kubeconfig', '--cluster', '--user', '-s', '--server', '--token', '-o', '--output', '-l', '--selector', '--field-selector', '--request-timeout', '-f', '--filename'])
+
+const splitSubcommand = (args: readonly string[], valueFlags: ReadonlySet<string>): { sub: string | undefined; rest: string[] } => {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!
+    if (a === '--') return { sub: args[i + 1], rest: args.slice(i + 2) }
+    if (valueFlags.has(a)) { i += 1; continue }
+    if (a.startsWith('-')) continue
+    return { sub: a, rest: args.slice(i + 1) }
+  }
+  return { sub: undefined, rest: [] }
+}
+
+const beforeDoubleDash = (args: readonly string[]): string[] => {
+  const i = args.indexOf('--')
+  return i === -1 ? [...args] : args.slice(0, i)
+}
+
 const containerTty: Rule = (c) => {
-  const sub = c.args[0]
   if (CONTAINER_CLIS.has(c.prog)) {
+    const { sub, rest } = splitSubcommand(c.args, DOCKER_VALUE_FLAGS)
     if (sub === 'attach') return { reason: `\`${c.prog} attach\` streams a container's console until it exits`, suggestion: `use \`${c.prog} logs --tail 200 <container>\`` }
-    if ((sub === 'run' || sub === 'exec' || sub === 'start') && (shortCluster(c.args, 'it') || (has(c.args, '--interactive') && has(c.args, '--tty')) || (sub === 'start' && has(c.args, '-a', '-i', '--attach', '--interactive')))) {
+    const flags = beforeDoubleDash(rest)
+    const interactive = shortCluster(flags, 'i') || has(flags, '--interactive')
+    const tty = shortCluster(flags, 't') || has(flags, '--tty')
+    const detached = shortCluster(flags, 'd') || has(flags, '-d', '--detach')
+    if ((sub === 'run' || sub === 'exec' || sub === 'start') && !detached && ((interactive && tty) || (sub === 'start' && (interactive || has(flags, '-a', '--attach'))))) {
       return { reason: `\`${c.prog} ${sub} -it\` needs an interactive terminal`, suggestion: `drop \`-it\` and pass the command to run, e.g. \`${c.prog} ${sub === 'start' ? 'exec' : sub} <container> <command>\`` }
     }
     return undefined
   }
   if (c.prog === 'kubectl' || c.prog === 'oc') {
+    const { sub, rest } = splitSubcommand(c.args, KUBE_VALUE_FLAGS)
     if (sub === 'attach') return { reason: `\`${c.prog} attach\` streams a pod's console`, suggestion: `use \`${c.prog} logs --tail 200 <pod>\`` }
-    if ((sub === 'exec' || sub === 'run' || sub === 'debug') && (shortCluster(c.args, 'it') || (has(c.args, '--stdin') && has(c.args, '--tty')))) {
+    const flags = beforeDoubleDash(rest)
+    const interactive = shortCluster(flags, 'i') || has(flags, '--stdin', '--interactive')
+    const tty = shortCluster(flags, 't') || has(flags, '--tty')
+    if ((sub === 'exec' || sub === 'run' || sub === 'debug') && interactive && tty) {
       return { reason: `\`${c.prog} ${sub} -it\` needs an interactive terminal`, suggestion: `drop \`-it\`: \`${c.prog} exec <pod> -- <command>\`` }
     }
   }
@@ -310,7 +338,7 @@ const gitEditor: Rule = (c) => {
     if (has(rest, '-m', '--message', '-F', '--file', '-C', '--reuse-message', '--no-edit', '--fixup', '--squash', '--allow-empty-message', '--dry-run') || rest.some(a => /^-[a-zA-Z]*m./.test(a) || /^-[a-zA-Z]*m$/.test(a) || /^-[a-zA-Z]*F/.test(a))) return undefined
     return { reason: '`git commit` without a message opens an editor', suggestion: 'pass the message: `git commit -m "<message>"` (or `--no-edit` when amending)' }
   }
-  if (sub === 'tag' && has(rest, '-a', '--annotate', '-s', '--sign') && !has(rest, '-m', '--message', '-F', '--file')) {
+  if (sub === 'tag' && (has(rest, '-a', '--annotate', '-s', '--sign') || shortCluster(rest, 'a') || shortCluster(rest, 's')) && !has(rest, '-m', '--message', '-F', '--file') && !rest.some(a => /^-[a-zA-Z]*[mF]/.test(a))) {
     return { reason: '`git tag -a` without `-m` opens an editor', suggestion: 'add `-m "<message>"`' }
   }
   if (sub === 'revert' && !noEdit && !has(rest, '-n', '--no-commit', '--abort', '--quit', '--skip', '--continue')) {
@@ -397,7 +425,7 @@ const WATCH_PROGS: Record<string, (args: string[]) => boolean> = {
   'browser-sync': () => true,
   tsc: (a) => has(a, '-w', '--watch'),
   jest: (a) => has(a, '--watch', '--watchAll'),
-  vitest: (a) => a[0] === 'watch' || a[0] === 'dev' || has(a, '--watch', '-w'),
+  vitest: (a) => { const pos = positionals(a); return (pos[0] !== 'run' && pos[0] !== 'bench' && pos.some(p => p === 'watch' || p === 'dev')) || has(a, '--watch', '-w') },
   mocha: (a) => has(a, '-w', '--watch'),
   ava: (a) => has(a, '-w', '--watch'),
   webpack: (a) => has(a, '-w', '--watch'),
@@ -427,7 +455,7 @@ const watch: Rule = (c, o) => {
   const script = scriptName(c)
   if (script !== undefined) {
     const extra = afterDoubleDash(c.args)
-    if (/(^|[:_-])watch($|[:_-])/.test(script) || has(c.args, '--watch', '--watchAll') || has(extra, '-w')) {
+    if (/(^|[:_-])watch($|[:_-])/.test(script) || has(c.args, '--watch', '--watchAll') || has(extra, '-w') || (c.prog === 'bun' && has(c.args, '--hot'))) {
       return { reason: `\`${c.prog} ${script}\` runs in watch mode and never exits`, suggestion: `run the one-shot variant (e.g. \`${c.prog} test -- --watch=false\` / \`vitest run\` / \`jest --ci\`), or ${BG}` }
     }
     return undefined
@@ -447,7 +475,7 @@ const SERVER_SCRIPTS = /^(dev|develop|start|serve|server|preview|watch|storybook
 const ONE_SHOT_SCRIPT = /[:_-](?:build|lint|test|check|types?|typecheck|clean|gen|generate|codegen|format|fmt|setup|db|migrate|seed|install|prepare|deps|docs?|once|ci)(?:$|[:_-])/
 const SERVER_PROGS: Record<string, (args: string[]) => boolean> = {
   next: (a) => a[0] === 'dev' || a[0] === 'start',
-  vite: (a) => a[0] === undefined || a[0].startsWith('-') || ['dev', 'serve', 'preview'].includes(a[0]),
+  vite: (a) => !positionals(a).some(p => p === 'build' || p === 'optimize'),
   nuxt: (a) => ['dev', 'preview', 'start'].includes(a[0] ?? ''),
   nuxi: (a) => ['dev', 'preview'].includes(a[0] ?? ''),
   astro: (a) => ['dev', 'preview', 'start'].includes(a[0] ?? ''),
@@ -518,24 +546,34 @@ const server: Rule = (c) => {
   const pos = positionals(c.args)
   const modIndex = c.args.indexOf('-m')
   const firstPosIndex = c.args.findIndex(a => !a.startsWith('-'))
-  if (PYTHONS.test(c.prog) && modIndex !== -1 && (firstPosIndex === -1 || modIndex < firstPosIndex) && ['http.server', 'SimpleHTTPServer', 'uvicorn', 'flask', 'gunicorn', 'streamlit', 'jupyter', 'mkdocs', 'pydoc'].includes(c.args[modIndex + 1] ?? '')) {
+  if (PYTHONS.test(c.prog) && modIndex !== -1 && (firstPosIndex === -1 || modIndex < firstPosIndex) && ['http.server', 'SimpleHTTPServer', 'uvicorn', 'flask', 'gunicorn', 'streamlit', 'jupyter', 'mkdocs', 'pydoc', 'fastapi', 'celery'].includes(c.args[modIndex + 1] ?? '')) {
     const mod = c.args[modIndex + 1]!
     const modArgs = c.args.slice(modIndex + 2)
     if (mod === 'flask' && !positionals(modArgs).includes('run')) return undefined
     if ((mod === 'streamlit' || mod === 'mkdocs') && !['run', 'serve'].includes(modArgs[0] ?? '')) return undefined
+    if (mod === 'fastapi' && !['dev', 'run'].includes(modArgs[0] ?? '')) return undefined
+    if (mod === 'celery' && !modArgs.includes('worker') && !modArgs.includes('beat')) return undefined
     if (mod === 'jupyter' && !['notebook', 'lab'].includes(modArgs[0] ?? '')) return undefined
     if (mod === 'pydoc' && !has(modArgs, '-p', '-b')) return undefined
     return { reason: `\`python -m ${mod}\` starts a server that never exits`, suggestion: `${BG}; then probe it with \`curl\`` }
   }
-  if (PYTHONS.test(c.prog) && pos.some(p => /(^|\/)manage\.py$/.test(p)) && pos.includes('runserver')) {
+  if (PYTHONS.test(c.prog) && pos.some(p => /(^|[\\/])manage\.py$/.test(p)) && pos.includes('runserver')) {
     return { reason: '`manage.py runserver` starts a server that never exits', suggestion: `${BG}; then probe it with \`curl\`` }
   }
   if (c.prog === 'php' && (has(c.args, '-S') || (pos[0] === 'artisan' && (pos[1] === 'serve' || pos[1] === 'queue:work' || pos[1] === 'horizon')))) {
     return { reason: '`php` is starting a server or worker that never exits', suggestion: `${BG}; then probe it with \`curl\`` }
   }
-  if ((CONTAINER_CLIS.has(c.prog) && c.args[0] === 'compose' && c.args.includes('up')) || (c.prog === 'docker-compose' && c.args.includes('up'))) {
-    if (has(c.args, '-d', '--detach', '--wait', '--abort-on-container-exit', '--exit-code-from')) return undefined
-    return { reason: '`compose up` without `-d` attaches to container logs and never exits', suggestion: 'add `-d` (or `--wait`), then check `docker compose ps` / `docker compose logs --tail 100`' }
+  if (CONTAINER_CLIS.has(c.prog) || c.prog === 'docker-compose') {
+    const compose = c.prog === 'docker-compose'
+      ? splitSubcommand(c.args, COMPOSE_VALUE_FLAGS)
+      : (() => {
+          const top = splitSubcommand(c.args, DOCKER_VALUE_FLAGS)
+          return top.sub === 'compose' ? splitSubcommand(top.rest, COMPOSE_VALUE_FLAGS) : undefined
+        })()
+    if (compose?.sub === 'up') {
+      if (has(compose.rest, '-d', '--detach', '--wait', '--abort-on-container-exit', '--exit-code-from')) return undefined
+      return { reason: '`compose up` without `-d` attaches to container logs and never exits', suggestion: 'add `-d` (or `--wait`), then check `docker compose ps` / `docker compose logs --tail 100`' }
+    }
   }
   // `yes` on its own floods the output forever; `yes | cmd` is the usual way to answer prompts.
   if (c.prog === 'yes' && !c.piped) return { reason: '`yes` prints forever and never exits', suggestion: 'pipe it into the command that needs answers (`yes | <command>`), or drop it' }
@@ -557,12 +595,28 @@ const follow: Rule = (c) => {
   if (c.prog === 'journalctl' && has(a, '-f', '--follow')) {
     return { reason: '`journalctl -f` follows the journal forever', suggestion: 'use `journalctl -n 200 --no-pager`' }
   }
-  if ((CONTAINER_CLIS.has(c.prog) || c.prog === 'kubectl' || c.prog === 'oc' || c.prog === 'docker-compose') && (a.includes('logs') || a[0] === 'events') && (has(a, '-f', '--follow') || a[0] === 'events')) {
-    if (a[0] === 'events' && has(a, '--since') && has(a, '--until')) return undefined
-    return { reason: `\`${c.prog} ${a[0]}${a[0] === 'events' ? '' : ' -f'}\` streams forever`, suggestion: `use \`${c.prog} logs --tail 200 <name>\` (without \`-f\`)` }
+  if (CONTAINER_CLIS.has(c.prog) || c.prog === 'docker-compose') {
+    const { sub, rest } = c.prog === 'docker-compose'
+      ? splitSubcommand(c.args, COMPOSE_VALUE_FLAGS)
+      : (() => {
+          const top = splitSubcommand(c.args, DOCKER_VALUE_FLAGS)
+          return top.sub === 'compose' ? splitSubcommand(top.rest, COMPOSE_VALUE_FLAGS) : top
+        })()
+    if (sub === 'logs' && has(rest, '-f', '--follow')) {
+      return { reason: `\`${c.prog} logs -f\` streams forever`, suggestion: `use \`${c.prog} logs --tail 200 <name>\` (without \`-f\`)` }
+    }
+    if (sub === 'events' && !(has(rest, '--since') && has(rest, '--until'))) {
+      return { reason: `\`${c.prog} events\` streams forever`, suggestion: `pass \`--since\` and \`--until\`, or ${BG}` }
+    }
   }
-  if ((c.prog === 'kubectl' || c.prog === 'oc') && (a[0] === 'port-forward' || a[0] === 'proxy' || has(a, '-w', '--watch', '--watch-only'))) {
-    return { reason: `\`${c.prog} ${a[0]}\` keeps running until interrupted`, suggestion: a[0] === 'port-forward' || a[0] === 'proxy' ? BG : 'drop `--watch` and poll with a plain `get`' }
+  if (c.prog === 'kubectl' || c.prog === 'oc') {
+    const { sub, rest } = splitSubcommand(c.args, KUBE_VALUE_FLAGS)
+    if (sub === 'logs' && has(rest, '-f', '--follow')) {
+      return { reason: `\`${c.prog} logs -f\` streams forever`, suggestion: `use \`${c.prog} logs --tail 200 <name>\` (without \`-f\`)` }
+    }
+    if (sub === 'port-forward' || sub === 'proxy' || has(beforeDoubleDash(c.args), '-w', '--watch', '--watch-only')) {
+      return { reason: `\`${c.prog} ${sub ?? a[0]}\` keeps running until interrupted`, suggestion: sub === 'port-forward' || sub === 'proxy' ? BG : 'drop `--watch` and poll with a plain `get`' }
+    }
   }
   if (c.prog === 'ping' && !has(a, '-c', '-n', '-w', '-W') && !a.some(x => /^-c\d+$/.test(x))) {
     return { reason: '`ping` without a count runs forever', suggestion: 'add a count: `ping -c 4 <host>`' }
@@ -594,7 +648,7 @@ const prompt: Rule = (c, o) => {
   if ((c.prog === 'npm' || c.prog === 'yarn') && (a[0] === 'init' && positionals(a).length === 1) && !has(a, '-y', '--yes')) {
     return { reason: `\`${c.prog} init\` asks a series of questions`, suggestion: `use \`${c.prog} init -y\`` }
   }
-  if (c.prog === 'ssh-keygen' && !has(a, '-N') && !has(a, '-l', '-F', '-R', '-y', '-Y', '-H', '-r', '-k', '-Q', '-e', '-i', '-D') ) {
+  if (c.prog === 'ssh-keygen' && !has(a, '-N') && !has(a, '-l', '-F', '-R', '-y', '-Y', '-H', '-r', '-k', '-Q', '-e', '-i', '-D', '-A', '-B') && !['l', 'F', 'R', 'y', 'H', 'r', 'k', 'Q', 'e', 'i', 'D', 'A', 'B'].some(ch => shortCluster(a, ch))) {
     return { reason: '`ssh-keygen` prompts for a file name and passphrase', suggestion: 'pass them: `ssh-keygen -t ed25519 -f <path> -N ""`' }
   }
   if (['passwd', 'adduser', 'visudo', 'vipw', 'crontab'].includes(c.prog) && !(c.prog === 'crontab' && !has(a, '-e')) && !(c.prog === 'adduser' && has(a, '--disabled-password', '--gecos'))) {
@@ -666,6 +720,18 @@ const VALUE_WRAPPERS: Record<string, Set<string>> = {
 
 const NPM_EXEC_VALUE_FLAGS = new Set(['-p', '--package', '-w', '--workspace', '--prefix', '-C', '-c', '--call'])
 
+const findRunnerSub = (prog: string, args: readonly string[]): number => {
+  const valueFlags = RUNNER_VALUE_FLAGS[prog]
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!
+    if (a === '--') return -1
+    if (valueFlags?.has(a)) { i += 1; continue }
+    if (a.startsWith('-')) continue
+    return i
+  }
+  return -1
+}
+
 /** Strip wrapper programs; returns undefined when a wrapper bounds the run (e.g. `timeout`). */
 function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDialect = 'posix'): { argv: string[]; env: Record<string, string> } | undefined {
   let words = [...argv]
@@ -673,6 +739,11 @@ function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDiale
   for (let guard = 0; guard < 10 && words.length > 0; guard += 1) {
     if (dialect === 'posix' && words.length > 1 && (words[0] === '!' || words[0] === 'then' || words[0] === 'do' || words[0] === 'else')) {
       words = words.slice(1)
+      continue
+    }
+    if (words.length > 1 && words[0] === '{') {
+      words = words.slice(1)
+      if (words.at(-1) === '}') words = words.slice(0, -1)
       continue
     }
     const prog = basename(words[0]!)
@@ -692,6 +763,7 @@ function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDiale
     if (valueFlags !== undefined) {
       if (prog === 'sudo' && words.length === 1) break
       let i = 1
+      let sudoNonInteractive = false
       while (i < words.length) {
         const w = words[i]!
         if (prog === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
@@ -699,6 +771,9 @@ function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDiale
           vars[w.slice(0, eq)] = w.slice(eq + 1)
           i += 1
           continue
+        }
+        if (prog === 'sudo' && (w === '-n' || w === '-S' || w === '--non-interactive' || w === '--stdin' || (/^-[A-Za-z]+$/.test(w) && !valueFlags.has(`-${w[1]}`) && (w.includes('n') || w.includes('S'))))) {
+          sudoNonInteractive = true
         }
         if (valueFlags.has(w)) { i += 2; continue }
         if (w.startsWith('-')) { i += 1; continue }
@@ -710,7 +785,7 @@ function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDiale
       } else {
         words = words.slice(i)
       }
-      if (prog === 'sudo') vars.__SUDO = '1'
+      if (prog === 'sudo' && !sudoNonInteractive) vars.__SUDO = '1'
       continue
     }
     if (prog === 'npx' || prog === 'pnpx' || prog === 'bunx') {
@@ -726,37 +801,53 @@ function unwrap(argv: string[], env: Record<string, string>, dialect: ShellDiale
       words = words.slice(i)
       continue
     }
-    if ((prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && (words[1] === 'exec' || words[1] === 'dlx' || words[1] === 'x')) {
-      words = words.slice(2)
-      while (words[0]?.startsWith('-')) words = words.slice(1)
-      continue
+    if (prog === 'pnpm' || prog === 'yarn' || prog === 'bun') {
+      const subIdx = findRunnerSub(prog, words.slice(1))
+      const sub = subIdx === -1 ? undefined : words[1 + subIdx]
+      if (sub === 'exec' || sub === 'dlx' || sub === 'x') {
+        words = words.slice(2 + subIdx)
+        while (words[0]?.startsWith('-')) {
+          const flag = words[0]!
+          if (flag === '--') { words = words.slice(1); break }
+          words = words.slice(flag === '-p' || flag === '--package' ? 2 : 1)
+        }
+        continue
+      }
     }
     if ((prog === 'uv' || prog === 'poetry' || prog === 'pipenv' || prog === 'pdm' || prog === 'hatch' || prog === 'rye') && words[1] === 'run') {
       words = words.slice(2)
-      while (words[0]?.startsWith('-')) words = words.slice(words[0] === '--with' || words[0] === '--python' || words[0] === '-p' ? 2 : 1)
+      while (words[0]?.startsWith('-')) {
+        const flag = words[0]!
+        words = words.slice(flag === '--with' || flag === '--python' || flag === '-p' || flag === '--directory' || flag === '--from' || flag === '--env-file' ? 2 : 1)
+      }
       continue
     }
     if (prog === 'bundle' && words[1] === 'exec') { words = words.slice(2); continue }
-    if (prog === 'npm' && (words[1] === 'exec' || words[1] === 'x')) {
-      const dash = words.indexOf('--')
-      if (dash !== -1) {
-        words = words.slice(dash + 1)
+    if (prog === 'npm') {
+      const subIdx = findRunnerSub('npm', words.slice(1))
+      const sub = subIdx === -1 ? undefined : words[1 + subIdx]
+      if (sub === 'exec' || sub === 'x') {
+        const tail = words.slice(2 + subIdx)
+        const dash = tail.indexOf('--')
+        if (dash !== -1) {
+          words = tail.slice(dash + 1)
+          continue
+        }
+        let i = 0
+        let callCmd: string | undefined
+        while (i < tail.length && tail[i]!.startsWith('-')) {
+          const flag = tail[i]!
+          if ((flag === '-c' || flag === '--call') && i + 1 < tail.length) { callCmd = tail[i + 1]; i += 2; continue }
+          if (flag.startsWith('--call=')) { callCmd = flag.slice('--call='.length); i += 1; continue }
+          i += NPM_EXEC_VALUE_FLAGS.has(flag) ? 2 : 1
+        }
+        if (callCmd !== undefined && i >= tail.length) {
+          words = ['sh', '-c', callCmd]
+        } else {
+          words = tail.slice(i)
+        }
         continue
       }
-      let i = 2
-      let callCmd: string | undefined
-      while (i < words.length && words[i]!.startsWith('-')) {
-        const flag = words[i]!
-        if ((flag === '-c' || flag === '--call') && i + 1 < words.length) { callCmd = words[i + 1]; i += 2; continue }
-        if (flag.startsWith('--call=')) { callCmd = flag.slice('--call='.length); i += 1; continue }
-        i += NPM_EXEC_VALUE_FLAGS.has(flag) ? 2 : 1
-      }
-      if (callCmd !== undefined && i >= words.length) {
-        words = ['sh', '-c', callCmd]
-      } else {
-        words = words.slice(i)
-      }
-      continue
     }
     break
   }
@@ -770,6 +861,56 @@ const SOLE_HELP = new Set(['-h', '-V', '-v', 'help', 'version'])
 const joinShellArgs = (args: readonly string[]): string =>
   args.length === 1 ? args[0]! : args.map(a => /\s/.test(a) && !a.includes('"') ? `"${a}"` : a).join(' ')
 
+const PWSH_VALUE_FLAGS = new Set([
+  '-executionpolicy', '-ep', '-inputformat', '-if', '-outputformat', '-of',
+  '-configurationname', '-config', '-settingsfile', '-workingdirectory', '-wd', '-windowstyle', '-w',
+])
+
+type ShellAction =
+  | { kind: 'exec'; command: string; dialect: ShellDialect }
+  | { kind: 'interactive'; reason: string; suggestion: string }
+
+function unwrapShellInvocation(prog: string, args: readonly string[]): ShellAction | undefined {
+  if (prog === 'cmd') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      if (/^\/c$/i.test(a) && args.length > i + 1) {
+        return { kind: 'exec', command: joinShellArgs(args.slice(i + 1)), dialect: 'powershell' }
+      }
+      if (/^\/k$/i.test(a)) {
+        return { kind: 'interactive', reason: '`cmd /k` keeps an interactive Command Prompt open after running', suggestion: 'use `cmd /c ...` instead of `cmd /k ...`' }
+      }
+      if (!a.startsWith('/')) break
+    }
+    return undefined
+  }
+  if (prog === 'pwsh' || prog === 'powershell') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      const lower = a.toLowerCase()
+      if (PWSH_VALUE_FLAGS.has(lower)) { i += 1; continue }
+      if (/^-(?:f|file|encodedcommand|ec|e|enc)$/i.test(a)) break
+      if (/^-(?:c|command)$/i.test(a) && args.length > i + 1) {
+        return { kind: 'exec', command: joinShellArgs(args.slice(i + 1)), dialect: 'powershell' }
+      }
+      if (!a.startsWith('-')) break
+    }
+    return undefined
+  }
+  if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(prog)) {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      if (a === '--') break
+      if (a === '-o' || a === '+o') { i += 1; continue }
+      if (a === '-c' || /^-[a-z]*c$/.test(a)) {
+        return args[i + 1] !== undefined ? { kind: 'exec', command: args[i + 1]!, dialect: 'posix' } : undefined
+      }
+      if (!a.startsWith('-')) break
+    }
+  }
+  return undefined
+}
+
 /**
  * Analyze a full command line for hanging commands.
  * @param command - raw shell text as the model wrote it.
@@ -777,8 +918,11 @@ const joinShellArgs = (args: readonly string[]): string =>
  * @returns the first finding, or undefined when nothing would hang.
  */
 export function analyzeCommand(command: string, options: AnalyzeOptions, depth = 0): Finding | undefined {
-  const disabled = new Set(options.disabledRules ?? [])
-  for (const simple of splitCommands(command, options.dialect)) {
+  return analyzeCommandList(splitCommands(command, options.dialect), options, new Set(options.disabledRules ?? []), depth)
+}
+
+function analyzeCommandList(commands: readonly SimpleCommand[], options: AnalyzeOptions, disabled: Set<RuleId>, depth: number): Finding | undefined {
+  for (const simple of commands) {
     if (simple.backgrounded) continue
     const finding = analyzeSimple(simple, options, disabled, depth)
     if (finding !== undefined) return finding
@@ -792,17 +936,22 @@ function analyzeSimple(simple: SimpleCommand, options: AnalyzeOptions, disabled:
   const [first, ...args] = unwrapped.argv
   const prog = basename(first!)
   if (prog === '&' && args.length > 0 && depth < 3) return analyzeSimple({ ...simple, argv: args }, options, disabled, depth + 1)
-  if (prog === 'cmd' && depth < 3) {
-    const ci = args.findIndex(a => /^\/[ck]$/i.test(a))
-    if (ci !== -1 && args.length > ci + 1) return analyzeCommand(joinShellArgs(args.slice(ci + 1)), { ...options, dialect: 'powershell' }, depth + 1)
-  }
-  if ((prog === 'pwsh' || prog === 'powershell') && depth < 3) {
-    const ci = args.findIndex(a => /^-(?:c|command)$/i.test(a))
-    if (ci !== -1 && args.length > ci + 1) return analyzeCommand(joinShellArgs(args.slice(ci + 1)), { ...options, dialect: 'powershell' }, depth + 1)
-  }
-  if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(prog) && depth < 3) {
-    const ci = args.findIndex(a => a === '-c' || /^-[a-z]*c$/.test(a))
-    if (ci !== -1 && args[ci + 1] !== undefined) return analyzeCommand(args[ci + 1]!, { ...options, dialect: 'posix' }, depth + 1)
+  if (depth < 3) {
+    const action = unwrapShellInvocation(prog, args)
+    if (action?.kind === 'interactive') {
+      return disabled.has('prompt') ? undefined : { rule: 'prompt', command: simple.text, reason: action.reason, suggestion: action.suggestion }
+    }
+    if (action?.kind === 'exec') {
+      const inner = splitCommands(action.command, action.dialect)
+      if (inner.length === 1 && !inner[0]!.backgrounded) {
+        inner[0] = {
+          ...inner[0]!,
+          stdinProvided: inner[0]!.stdinProvided || simple.stdinProvided,
+          stdoutPiped: inner[0]!.stdoutPiped || simple.stdoutPiped,
+        }
+      }
+      return analyzeCommandList(inner, { ...options, dialect: action.dialect }, disabled, depth + 1)
+    }
   }
   if (args.some(a => HELP.has(a)) || (args.length === 1 && SOLE_HELP.has(args[0]!))) return undefined
   const cmd: Cmd = {
@@ -815,7 +964,7 @@ function analyzeSimple(simple: SimpleCommand, options: AnalyzeOptions, disabled:
   }
   if (cmd.env.__SUDO === '1' && options.pty && !disabled.has('tty-prompt')) {
     const sudoFinding = RULES['tty-prompt']({ ...cmd, prog: 'sudo', args: [] }, options)
-    if (sudoFinding !== undefined && !simple.argv.slice(1).some(a => a === '-n' || a === '-S' || a === '--non-interactive' || a === '--stdin')) {
+    if (sudoFinding !== undefined) {
       return { rule: 'tty-prompt', command: simple.text, ...sudoFinding }
     }
   }

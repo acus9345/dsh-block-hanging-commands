@@ -58,6 +58,43 @@ export function tokenize(input: string, dialect: ShellDialect = 'posix'): Token[
       i += 2
       continue
     }
+    if (ch === '$' && dialect === 'posix' && input[i + 1] === "'") {
+      let j = i + 2
+      let value = ''
+      while (j < input.length && input[j] !== "'") {
+        if (input[j] === '\\' && j + 1 < input.length) {
+          value += input[j + 1]
+          j += 2
+          continue
+        }
+        value += input[j]
+        j += 1
+      }
+      word += value
+      raw += input.slice(i, j + 1)
+      inWord = true
+      i = j + 1
+      continue
+    }
+    if (dialect === 'powershell' && (!inWord || word.endsWith('=')) && (input.startsWith("@'\n", i) || input.startsWith("@'\r\n", i) || input.startsWith('@"\n', i) || input.startsWith('@"\r\n', i))) {
+      const quote = input[i + 1]!
+      const lineEnd = input.indexOf('\n', i)
+      const bodyStart = lineEnd + 1
+      const terminator = new RegExp(`^${quote}@(?=$|[\\s;|&<>()])`, 'm')
+      const body = input.slice(bodyStart)
+      const end = terminator.exec(body)
+      const after = end === null ? input.length : bodyStart + end.index + 2
+      word += end === null ? body : body.slice(0, end.index)
+      raw += input.slice(i, after)
+      inWord = true
+      i = after
+      continue
+    }
+    if (dialect === 'powershell' && !inWord && input.startsWith('<#', i)) {
+      const end = input.indexOf('#>', i + 2)
+      i = end === -1 ? input.length : end + 2
+      continue
+    }
     if (ch === "'") {
       const end = input.indexOf("'", i + 1)
       const stop = end === -1 ? input.length : end
@@ -122,9 +159,9 @@ export function tokenize(input: string, dialect: ShellDialect = 'posix'): Token[
 function skipHeredoc(input: string, start: number, tokens: Token[], dialect: ShellDialect): number {
   let i = start
   while (input[i] === ' ' || input[i] === '\t') i += 1
-  const match = /^(['"]?)([A-Za-z0-9_.-]+)\1/.exec(input.slice(i))
+  const match = /^(?:(['"])([A-Za-z0-9_.-]+)\1|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))/.exec(input.slice(i))
   if (match === null) return i
-  const delimiter = match[2]!
+  const delimiter = (match[2] ?? match[3] ?? match[4])!
   tokens.push({ kind: 'word', value: delimiter, raw: match[0] })
   i += match[0].length
   const lineEnd = input.indexOf('\n', i)
